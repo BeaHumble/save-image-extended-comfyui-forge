@@ -79,8 +79,16 @@ class SaveImageExtended:
       'required': {
         'images': ('IMAGE', ),
         'filename_prefix': ('STRING', {'default': self.filename_prefix, 'multiline': False, 'tooltip': "Fixed string prefixed to file name"}),
-        'filename_keys': ('STRING', {'default': self.filename_keys, 'multiline': True, 'tooltip': "Comma separated string with sampler parameters to add to filename. \n* Example: `sampler_name, scheduler, cfg, denoise` Added to filename in written order. \n* Example: also accepts `vae_name` `model_name` (upscale model), `ckpt_name` (checkpoint). \n* `resolution`  also works. \n\n* ANY parameter name of any node will work. The same applies to `foldername_keys`"}),
+        'filename_keys': ('STRING', {'default': self.filename_keys, 'multiline': True, 'tooltip': "Comma separated string with sampler parameters to add to filename. \n* Example: `fncounter, sampler_name, scheduler, cfg, denoise` Added to filename in written order. \n* Example: also accepts `vae_name` `model_name` (upscale model), `ckpt_name` (checkpoint). \n* `resolution`  also works. \n\n* ANY parameter name of any node will work. The same applies to `foldername_keys`"}),
         'foldername_prefix': ('STRING', {'default': self.foldername_prefix, 'multiline': False, 'tooltip': "Fixed string prefixed to subfolders"}),
+        'max_prompt_length': ('INT', {
+            'default': 100,
+            'min': 0,
+            'max': 500,
+            'step': 10,
+            'display': 'slider',
+            'tooltip': "Maximum number of characters from CLIP text inputs used in filenames. 0 = unlimited."
+        }),
         'foldername_keys': ('STRING', {'default': self.foldername_keys, 'multiline': True, 'tooltip': "Same rules as for `filename_keys`. Create subfolders by using `/` or `../` etc"}),
         'delimiter': ('STRING', {'default': self.delimiter, 'multiline': False, 'tooltip': "Any string you like. You can also use `/` to create subfolders"}),
         'save_job_data': ([
@@ -320,7 +328,28 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
       elif isinstance(value, dict):
         self.find_keys_recursively(value, keys_to_find, found_values)
   
-  
+  # helper to find node by name
+  def find_workflow_node_id(self, node_name, extra_pnginfo):
+    if not isinstance(extra_pnginfo, dict):
+      return None
+
+    workflow = extra_pnginfo.get('workflow', {})
+    nodes = workflow.get('nodes', [])
+
+    # First, try ComfyUI's internal "Node name for S&R".
+    for workflow_node in nodes:
+      properties = workflow_node.get('properties') or {}
+      if properties.get('Node name for S&R') == node_name:
+        return str(workflow_node.get('id'))
+
+    # If no internal-name match, try the visible node title.
+    for workflow_node in nodes:
+      if workflow_node.get('title') == node_name:
+        return str(workflow_node.get('id'))
+
+    return None
+
+
   def cleanup_fileName(self, file='', extToRemove=modelExtensions):
     if isinstance(file, str):
       # takes care of all the possible safetensor extensions under the sun
@@ -374,7 +403,7 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
   # Roman Numerals              'ↁ'       False       False     True
   # --------------------------- --------- ----------- --------- -----------
   # def generate_custom_name: (self, keys_to_extract, prefix, delimiter, prompt, resolution, timestamp=datetime.now(), named_keys=False):
-  def generate_custom_name(self, keys_to_extract, prefix, delimiter, prompt, resolution, timestamp=datetime.now(), named_keys=False):
+  def generate_custom_name(self, keys_to_extract, prefix, delimiter, prompt, resolution, timestamp=datetime.now(), named_keys=False, max_prompt_length=0, extra_pnginfo=None):
     custom_name = []
 
     # only filename has prefix
@@ -403,9 +432,13 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
         
         value = None
         node, nodeKey = None, None
-        
+
+        # Custom sequential counter placeholder
+        if key == 'fncounter':
+          value = '__SIE_FNCOUNTER__'
+
         # datetime format
-        if '%' in key:
+        if value is None and '%' in key:
           value = timestamp.strftime(key)
         
         # check if there is an os.sep involved, cleanup the key
@@ -458,9 +491,27 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
                     self.find_keys_recursively(prompt, ['lora_name', nodeKey], found_values)
                   else:
                     self.find_keys_recursively(prompt, [nodeKey], found_values)
+
               else:
-                # key is in the form string.string = fixed string; still, we remove extra stuff and known extensions
-                value = self.cleanup_fileName(key)
+                # Try resolving string.string as NodeName.widget_name
+                node, nodeKey = self.find_workflow_node_id(splitKey[0], extra_pnginfo), splitKey[1]
+
+                if node is not None and node in prompt:
+                  if debug:
+                    print(f"debug generate_custom_name: --node.nodeKey = {node}.{nodeKey}")
+
+                  if nodeKey == 'ckpt_path':
+                    self.find_keys_recursively(prompt[node], ['ckpt_name', nodeKey], found_values)
+                  elif nodeKey == 'control_net_path':
+                    self.find_keys_recursively(prompt[node], ['control_net_name', nodeKey], found_values)
+                  elif nodeKey == 'lora_path':
+                    self.find_keys_recursively(prompt[node], ['lora_name', nodeKey], found_values)
+                  else:
+                    self.find_keys_recursively(prompt[node], [nodeKey], found_values)
+
+                else:
+                  # No matching node: retain the existing fixed-string behavior.
+                  value = self.cleanup_fileName(key)
             else:
               # key is in the form ".string" or "string." or "." - we won't clean that up and keep as is, maybe it's a separator
               value = key
@@ -512,6 +563,17 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
             value = found_values[nodeKey]
           else:
             value = self.cleanup_fileName(value)
+            # Sanitize and limit CLIP prompt text used in filenames
+            if nodeKey == 'text':
+                value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '', value)
+                value = re.sub(r'\s+', '_', value)
+                value = re.sub(r'_+', '_', value)
+                value = value.strip('._ ')
+
+                # Limit prompt length to avoid filesystem path errors
+                if max_prompt_length > 0 and len(value) > max_prompt_length:
+                    truncated = value[:max_prompt_length]
+                    value = truncated.rsplit('_', 1)[0] or truncated
         elif isinstance(value, float):
           # value = round(float(value), 1)  # too much rounding
           value = float(f'{value:.10g}')
@@ -831,6 +893,7 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
       prompt=None,
       quality=quality,
       named_keys=named_keys,
+      max_prompt_length=100,
     ):
     
     if debug: 
@@ -864,8 +927,15 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
     resolution = f'{img.width}x{img.height}'
     
     timestamp = datetime.now()
-    custom_foldername = self.generate_custom_name(foldername_keys_to_extract, foldername_prefix, delimiter, prompt, resolution, timestamp, named_keys)
-    custom_filename = self.generate_custom_name(filename_keys_to_extract, filename_prefix, delimiter, prompt, resolution, timestamp, named_keys)
+    custom_foldername = self.generate_custom_name(
+      foldername_keys_to_extract, foldername_prefix, delimiter,
+      prompt, resolution, timestamp, named_keys, 0, extra_pnginfo
+    )
+
+    custom_filename = self.generate_custom_name(
+      filename_keys_to_extract, filename_prefix, delimiter,
+      prompt, resolution, timestamp, named_keys, max_prompt_length, extra_pnginfo
+    )
     
     # Create folders, count images, save images
     try:
@@ -886,26 +956,53 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
       if debug: print(f"debug save_images: filename=           {filename}")
       
       os.makedirs(output_path, exist_ok=True)
-      counter = self.get_latest_counter(output_path, filename, counter_digits, counter_position, output_ext)
-    
+
+      # Check whether our custom sequential counter is being used
+      fncounter_token = '__SIE_FNCOUNTER__'
+      use_fncounter = fncounter_token in filename
+
+      if use_fncounter:
+        # Find the highest existing five-digit prefix in the destination folder
+        fncounter_pattern = re.compile(rf'^(\d{{5}}){re.escape(delimiter)}')
+        fncounter = 1
+
+        for existing_file in output_path.iterdir():
+          if existing_file.is_file():
+            match = fncounter_pattern.match(existing_file.name)
+            if match:
+              fncounter = max(fncounter, int(match.group(1)) + 1)
+
+      # Preserve ComfyUI's original collision-based counter
+      counter = self.get_latest_counter(
+        output_path, filename, counter_digits, counter_position, output_ext
+      )
+
       results = list()
       for image in images:
         i = 255. * image.cpu().numpy()
         img = Image.fromarray(numpy.clip(i, 0, 255).astype(numpy.uint8))
-        
+
+        # Replace our custom counter placeholder for each individual image
+        if use_fncounter:
+          current_filename = filename.replace(
+            fncounter_token,
+            f'{fncounter:05d}'
+          )
+          fncounter += 1
+        else:
+          current_filename = filename
+
         if counter_digits > 0:
-          # issue/48
-          if filename:
+          if current_filename:
             if counter_position == 'last':
-              image_name = f'{filename}{delimiter}{counter:0{counter_digits}}{output_ext}'
+              image_name = f'{current_filename}{delimiter}{counter:0{counter_digits}}{output_ext}'
             else:
-              image_name = f'{counter:0{counter_digits}}{delimiter}{filename}{output_ext}'
+              image_name = f'{counter:0{counter_digits}}{delimiter}{current_filename}{output_ext}'
           else:
             image_name = f'{counter:0{counter_digits}}{output_ext}'
         else:
-          # issue/48
-          if filename:
-            image_name = f'{filename}{output_ext}'
+          if current_filename:
+            image_name = f'{current_filename}{output_ext}'
           else:
             image_name = f'{filename_prefix}{output_ext}'
         
