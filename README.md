@@ -234,6 +234,11 @@ TODO:
 - Preserves existing ComfyUI prompt and workflow metadata.
 - Supports metadata embedding across PNG, JPEG, and WebP output formats.
 
+<p align="center">
+ <img src="assets/2026.12.30_123004.jpg" />
+ <img src="assets/2026.12.30_123228.jpg" />
+</p>
+
 ### release 2.88 💾
 - updated pyproject.toml and README.md
 
