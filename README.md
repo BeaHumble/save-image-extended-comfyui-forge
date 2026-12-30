@@ -233,7 +233,6 @@ TODO:
 - Adds model and LoRA SHA-256 hashes for resource identification.
 - Preserves existing ComfyUI prompt and workflow metadata.
 - Supports metadata embedding across PNG, JPEG, and WebP output formats.
-- Supports concatenated prompts/conditionings.
 
 <p align="center">
  <img src="assets/2026.12.30_123004.jpg" />
