@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import json
+import hashlib
 import locale
 from datetime import datetime
 from pathlib import Path
@@ -14,13 +15,16 @@ import numpy
 
 # import cv2  # not faster then PIL
 
-version = 2.88
+version = 2.88g202612
 
 avif_supported = False
 jxl_supported = False
 
 debug = False
 # debug = True
+
+# Keep expensive model/LoRA hashes cached for the lifetime of this ComfyUI process.
+_SIE_SHA256_CACHE = {}
 
 # Avif is included in requirements.txt
 try:
@@ -707,13 +711,266 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
   # ██      ██  ██ ██ ██    ██ 
   # ██      ██   ████  ██████  
 
-  def genMetadataPng(self, img, prompt, extra_pnginfo=None):
+
+  # Build an A1111-style parameters string that Civitai can read.
+  # This is deliberately separate from filename generation and does not
+  # alter the existing ComfyUI prompt/workflow metadata.
+  def genCivitaiParameters(self, prompt, image_size):
+    if not isinstance(prompt, dict):
+      return None
+
+    def linked_node_ids(value):
+      if isinstance(value, (list, tuple)) and len(value) >= 1:
+        return [str(value[0])]
+      return []
+
+    # Find a sampler with the usual generation inputs.
+    sampler_node = None
+    for node_id, node in prompt.items():
+      class_type = node.get('class_type', '')
+      if 'KSampler' in class_type and isinstance(node.get('inputs'), dict):
+        inputs = node['inputs']
+        if 'positive' in inputs or 'seed' in inputs:
+          sampler_node = node
+          if 'positive' in inputs and 'negative' in inputs:
+            break
+
+    if sampler_node is None:
+      return None
+
+    sampler_inputs = sampler_node.get('inputs', {})
+
+    # Follow conditioning links back to text-encoding nodes. This supports
+    # concatenation nodes because every linked conditioning input is visited.
+    def collect_conditioning_text(value, visited=None):
+      if visited is None:
+        visited = set()
+      texts = []
+
+      for linked_id in linked_node_ids(value):
+        if linked_id in visited:
+          continue
+        visited.add(linked_id)
+        linked_node = prompt.get(linked_id)
+        if not isinstance(linked_node, dict):
+          continue
+
+        class_type = linked_node.get('class_type', '')
+        inputs = linked_node.get('inputs', {})
+
+        if 'CLIPTextEncode' in class_type or 'TextEncode' in class_type:
+          text_value = inputs.get('text')
+          if isinstance(text_value, str) and text_value.strip():
+            texts.append(text_value.strip())
+          # Do not follow the CLIP input; it is not conditioning text.
+          continue
+
+        # Conditioning combiners and other intermediary nodes can have
+        # multiple linked inputs. Preserve their input order.
+        for input_value in inputs.values():
+          texts.extend(collect_conditioning_text(input_value, visited))
+
+      return texts
+
+    positive_parts = collect_conditioning_text(sampler_inputs.get('positive'))
+    negative_parts = collect_conditioning_text(sampler_inputs.get('negative'))
+    positive = ' '.join(part for part in positive_parts if part)
+    negative = ' '.join(part for part in negative_parts if part)
+
+    # Follow the model connection upstream to discover model and LoRA loaders.
+    visited_model_nodes = set()
+    model_nodes = []
+
+    def walk_model(value):
+      for linked_id in linked_node_ids(value):
+        if linked_id in visited_model_nodes:
+          continue
+        visited_model_nodes.add(linked_id)
+        linked_node = prompt.get(linked_id)
+        if not isinstance(linked_node, dict):
+          continue
+        model_nodes.append((linked_id, linked_node))
+        for input_value in linked_node.get('inputs', {}).values():
+          walk_model(input_value)
+
+    walk_model(sampler_inputs.get('model'))
+
+    def resolve_model_path(filename, categories):
+      if not isinstance(filename, str) or not filename or filename == 'None':
+        return None
+      for category in categories:
+        try:
+          full_path = folder_paths.get_full_path(category, filename)
+        except Exception:
+          full_path = None
+        if full_path and os.path.isfile(full_path):
+          return full_path
+      return None
+
+    def hash_model_file(path):
+      if not path:
+        return None
+      cache = _SIE_SHA256_CACHE
+      try:
+        stat = os.stat(path)
+        cache_key = (os.path.normcase(path), stat.st_size, stat.st_mtime_ns)
+        if cache_key not in cache:
+          digest = hashlib.sha256()
+          with open(path, 'rb') as model_file:
+            for chunk in iter(lambda: model_file.read(8 * 1024 * 1024), b''):
+              digest.update(chunk)
+          # Civitai uses the first 10 characters of the full SHA-256 hash.
+          cache[cache_key] = digest.hexdigest()[:10]
+        return cache[cache_key]
+      except Exception as error:
+        print(f"SaveImageExtended metadata: Could not hash {path}: {error}")
+        return None
+
+    model_name = None
+    model_hash = None
+    loras = []
+
+    for node_id, node in model_nodes:
+      class_type = node.get('class_type', '')
+      inputs = node.get('inputs', {})
+
+      # Model/checkpoint loaders.
+      for key in ('ckpt_name', 'unet_name', 'model_name', 'checkpoint_name'):
+        filename = inputs.get(key)
+        if isinstance(filename, str) and filename and filename != 'None':
+          model_name = os.path.basename(filename.replace('\\', os.sep).replace('/', os.sep))
+          model_path = resolve_model_path(
+            filename, ('checkpoints', 'diffusion_models', 'unet', 'models')
+          )
+          model_hash = hash_model_file(model_path)
+          break
+
+      # Standard LoRA loaders and stack-style loaders (including rgthree).
+      for key, filename in inputs.items():
+        if not isinstance(filename, str) or not filename or filename == 'None':
+          continue
+        if not (key == 'lora_name' or re.fullmatch(r'lora(?:_\d+)?', key) or
+                re.fullmatch(r'lora_name_\d+', key)):
+          continue
+
+        suffix = key[len('lora'):] if key.startswith('lora_') else key.removeprefix('lora_name')
+        if suffix == '':
+          weight = inputs.get('strength_model', inputs.get('strength', 1.0))
+        else:
+          weight_key = 'strength' + suffix
+          weight = inputs.get(weight_key, 1.0)
+        try:
+          weight = float(weight)
+        except (TypeError, ValueError):
+          weight = 1.0
+
+        lora_display_name = os.path.basename(filename.replace('\\', os.sep).replace('/', os.sep))
+        lora_display_name = re.sub(r'\.(safetensors|ckpt|pt|pth|bin|gguf)$', '', lora_display_name, flags=re.I)
+        lora_path = resolve_model_path(filename, ('loras',))
+        lora_hash = hash_model_file(lora_path)
+        loras.append({
+          'name': lora_display_name,
+          'weight': weight,
+          'hash': lora_hash
+        })
+
+    # Avoid duplicate LoRA entries if a graph exposes the same loader twice.
+    unique_loras = []
+    seen_loras = set()
+    for lora in loras:
+      identity = (lora['name'], lora['weight'])
+      if identity not in seen_loras:
+        seen_loras.add(identity)
+        unique_loras.append(lora)
+    loras = unique_loras
+
+    # Include LoRAs in the prompt using the familiar A1111 syntax.
+    lora_tags = [
+      f"<lora:{lora['name']}:{lora['weight']:g}>"
+      for lora in loras
+    ]
+    if lora_tags:
+      positive = (positive + ' ' + ' '.join(lora_tags)).strip()
+
+    def clean_setting(value):
+      if value is None:
+        return ''
+      return str(value).replace('_', ' ').strip()
+
+    steps = sampler_inputs.get('steps', '')
+    cfg = sampler_inputs.get('cfg', '')
+    seed = sampler_inputs.get('seed', sampler_inputs.get('noise_seed', ''))
+    sampler = clean_setting(sampler_inputs.get('sampler_name', ''))
+    sampler_names = {
+      'euler': 'Euler',
+      'euler_ancestral': 'Euler a',
+      'heun': 'Heun',
+      'dpm_2': 'DPM2',
+      'dpm_2_ancestral': 'DPM2 a',
+      'lms': 'LMS',
+      'dpm_fast': 'DPM fast',
+      'dpm_adaptive': 'DPM adaptive',
+      'dpmpp_2s_ancestral': 'DPM++ 2S a',
+      'dpmpp_2m': 'DPM++ 2M',
+      'dpmpp_sde': 'DPM++ SDE',
+      'dpmpp_2m_sde': 'DPM++ 2M SDE',
+      'ddim': 'DDIM',
+      'uni_pc': 'UniPC',
+    }
+    sampler = sampler_names.get(sampler.replace(' ', '_').lower(), sampler)
+    scheduler = clean_setting(sampler_inputs.get('scheduler', ''))
+    denoise = sampler_inputs.get('denoise', None)
+
+    settings = [
+      f"Steps: {steps}" if steps != '' else None,
+      f"Sampler: {sampler}" if sampler else None,
+      f"Schedule type: {scheduler}" if scheduler else None,
+      f"CFG scale: {cfg}" if cfg != '' else None,
+      f"Seed: {seed}" if seed != '' else None,
+      f"Size: {image_size}",
+    ]
+
+    if denoise is not None and str(denoise) not in ('1', '1.0'):
+      settings.append(f"Denoising strength: {denoise}")
+
+    if model_name:
+      settings.append(f"Model: {os.path.splitext(model_name)[0]}")
+    if model_hash:
+      settings.append(f"Model hash: {model_hash}")
+
+    lora_hashes = {
+      lora['name']: lora['hash']
+      for lora in loras if lora.get('hash')
+    }
+    if lora_hashes:
+      settings.append('Lora hashes: "' + ', '.join(f'{name}: {value}' for name, value in lora_hashes.items()) + '"')
+
+    hashes = {}
+    if model_hash:
+      hashes['model'] = model_hash
+    for name, value in lora_hashes.items():
+      hashes['lora:' + name] = value
+    if hashes:
+      settings.append('Hashes: ' + json.dumps(hashes, separators=(',', ':')))
+
+    settings.append('Version: ComfyUI')
+    settings = [setting for setting in settings if setting]
+
+    result = positive
+    if negative:
+      result += '\nNegative prompt: ' + negative
+    result += '\n' + ', '.join(settings)
+    return result
+
+  def genMetadataPng(self, img, prompt, extra_pnginfo=None, parameters=None):
     metadata = PngInfo()
     if prompt is not None:
       metadata.add_text('prompt', json.dumps(prompt))
     if extra_pnginfo is not None:
       for x in extra_pnginfo:
         metadata.add_text(x, json.dumps(extra_pnginfo[x]))
+    if parameters:
+      metadata.add_text('parameters', parameters)
     
     return metadata
   
@@ -723,7 +980,7 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
   # ██       ██ ██  ██ ██      
   # ███████ ██   ██ ██ ██      
 
-  def genMetadataEXIF(self, img, prompt, extra_pnginfo=None):
+  def genMetadataEXIF(self, img, prompt, extra_pnginfo=None, parameters=None):
     metadata = {}
     if prompt is not None:
       metadata["prompt"] = prompt
@@ -757,6 +1014,10 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
     # exif[0x9286] = "Prompt: " + json.dumps(metadata['prompt'])     # UserComment
     exif[0x010f] = "Prompt: " + json.dumps(metadata['prompt'])     # Make
     exif[0x010e] = "Workflow: " + json.dumps(metadata.get('workflow', {})) # ImageDescription
+    if parameters:
+      # A1111/Civitai generation parameters.
+      exif[0x010d] = parameters
+      exif[0x9286] = b'ASCII\x00\x00\x00' + parameters.encode('utf-8')
     
     # exif[ExifTags.Base.UserComment] = piexif.helper.UserComment.dump(json.dumps(metadata), encoding="unicode")  # type 4
     # exif[ExifTags.Base.UserComment] = piexif.helper.UserComment.dump(json.dumps(metadata), encoding="jis")      # type 1
@@ -806,19 +1067,20 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
     output_ext = Path(image_path).suffix
     metadata = None
     kwargs = dict()
+    parameters = self.genCivitaiParameters(prompt, f"{img.width}x{img.height}") if save_metadata else None
     
     # TODO: see if convert_hdr_to_8bit=False make a change
     # https://pillow.readthedocs.io/en/stable/handbook/image-file-formats.html
     
     if output_ext in ['.avif', '.webp', '.jxl']:
-      if save_metadata: kwargs["exif"] = self.genMetadataEXIF(img, prompt, extra_pnginfo)
+      if save_metadata: kwargs["exif"] = self.genMetadataEXIF(img, prompt, extra_pnginfo, parameters)
       if quality == 100:
         kwargs["lossless"] = True
       else:
         kwargs["quality"] = quality
       kwargs["optimize"] = self.optimize_image
     if output_ext in ['.j2k', '.jp2', '.jpc', '.jpf', '.jpx', '.j2c']:
-      if save_metadata: kwargs["exif"] = self.genMetadataEXIF(img, prompt, extra_pnginfo)
+      if save_metadata: kwargs["exif"] = self.genMetadataEXIF(img, prompt, extra_pnginfo, parameters)
       if quality < 100:
         kwargs["irreversible"] = True
         # there is no such thing as compression level in JPEG2000. Read https://comprimato.com/blog/2017/06/22/bitrate-control-quality-layers-jpeg2000/
@@ -827,7 +1089,7 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
       else:
         kwargs["quality"] = quality
     elif output_ext in ['.jpg', '.jpeg']:
-      if save_metadata: kwargs["exif"] = self.genMetadataEXIF(img, prompt, extra_pnginfo)
+      if save_metadata: kwargs["exif"] = self.genMetadataEXIF(img, prompt, extra_pnginfo, parameters)
       # https://stackoverflow.com/questions/19303621/why-is-the-quality-of-jpeg-images-produced-by-pil-so-poor
       kwargs["subsampling"] = 0
       kwargs["quality"] = quality
@@ -836,7 +1098,7 @@ ComfyUI can only load PNG and WebP at the moment, AVIF is a PR that was sadly dr
       # tiff: no quality
       kwargs["optimize"] = self.optimize_image
     elif output_ext in ['.png', '.gif']:
-      if save_metadata: kwargs["pnginfo"] = self.genMetadataPng(img, prompt, extra_pnginfo)
+      if save_metadata: kwargs["pnginfo"] = self.genMetadataPng(img, prompt, extra_pnginfo, parameters)
     
       # png/gif: no quality, rather we convert quality to compression level in the 0-9 range
       old_min = 0
