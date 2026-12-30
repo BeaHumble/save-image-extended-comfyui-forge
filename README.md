@@ -225,6 +225,15 @@ TODO:
 - [x] test import cv2 / OpenCV: https://github.com/python-pillow/Pillow/issues/5986 -> not faster then PIL
 
 
+### version 2.88g202612
+- Added A1111-compatible generation parameters to saved images.
+- Extracts positive and negative prompts by following the KSampler's conditioning connections, including multiple concatenated prompt nodes.
+- Extracts sampler, scheduler, steps, CFG, seed, denoise, and image dimensions.
+- Detects connected LoRA loaders and extracts resource filenames and strengths.
+- Adds model and LoRA SHA-256 hashes for resource identification.
+- Preserves existing ComfyUI prompt and workflow metadata.
+- Supports metadata embedding across PNG, JPEG, and WebP output formats.
+
 ### release 2.88 💾
 - updated pyproject.toml and README.md
 
