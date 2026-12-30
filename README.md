@@ -225,7 +225,7 @@ TODO:
 - [x] test import cv2 / OpenCV: https://github.com/python-pillow/Pillow/issues/5986 -> not faster then PIL
 
 
-### version 2.88g202612
+### version 2.88 g202612
 - Added A1111-compatible generation parameters to saved images.
 - Extracts positive and negative prompts by following the KSampler's conditioning connections, including multiple concatenated prompt nodes.
 - Extracts sampler, scheduler, steps, CFG, seed, denoise, and image dimensions.
